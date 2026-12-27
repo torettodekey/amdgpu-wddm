@@ -1,9 +1,48 @@
+diff --git a/driver/umd/dxvk/ddi-resource.cpp b/driver/umd/dxvk/ddi-resource.cpp
+index c0850efc..440af3d4 100644
+--- a/driver/umd/dxvk/ddi-resource.cpp
++++ b/driver/umd/dxvk/ddi-resource.cpp
+@@ -2,6 +2,7 @@
+ #include "ddi-resource.h"
+ #include "diagnostics.h"
+ #include "runtime-surface-format.h"
++#include "sw-video-decoder.h"
+ #include <algorithm>
+ #include <utility>
+ #include <cstring>
+@@ -449,6 +450,10 @@ bool engine_layout_resource(const D3D11DDIARG_CREATERESOURCE &s) {
+         (s.MiscFlags&D3DWDDM1_3DDI_RESOURCE_MISC_CROSS_ADAPTER) ||
+         !(s.MiscFlags&D3D10_DDI_RESOURCE_MISC_SHARED))
+         return false;
++    // GeForce NOW only: its shared NV12 decode textures take this form too. The LINEAR SURFACE form of a shared texture
++    // lives in the aperture alone, and the non-local budget of that process refuses it (MakeResident, E_OUTOFMEMORY);
++    // the allocation of this form is in video memory. No other process, the compositor included, opens these textures.
++    if (s.Format==DXGI_FORMAT_NV12 && software_decoder_image()) return true;
+     const bool linear=s.ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D && s.MipLevels==1 && s.ArraySize==1 &&
+         s.SampleDesc.Count==1 && !s.SampleDesc.Quality && s.Usage==D3D10_DDI_USAGE_DEFAULT && !s.MapFlags &&
+         (s.Format==DXGI_FORMAT_NV12 || runtime_surface_format(s.Format)!=nullptr);
+@@ -1109,6 +1114,15 @@ void create_resource_common(D3D10DDI_HDEVICE h,const D3D11DDIARG_CREATERESOURCE
+     enter_context(h,[&](ID3D11DeviceContext4 &) {
+         auto &owner=*static_cast<DdiDeviceHandle *>(h.pDrvPrivate)->owner;
+         if (!s || !desc || !owner.device()) { report_ddi_error(owner,D3DDDIERR_DEVICEREMOVED,DdiErrorClass::unsupported); return; }
++        if (software_decoder_image() && (desc->pPrimaryDesc || (desc->BindFlags&D3D10_DDI_BIND_PRESENT) ||
++            (desc->MiscFlags&D3D10_DDI_RESOURCE_MISC_SHARED) || desc->Format==DXGI_FORMAT_NV12)) {
++            static std::atomic_uint notes{64};
++            const auto *m=desc->pMipInfoList;
++            device_life_note(notes,"BC250 video: create format=%u %ux%u mips=%u array=%u bind=%08X misc=%08X usage=%u map=%08X "
++                "primary=%u video-memory=%u thread=%lu\n",unsigned(desc->Format),m ? m->TexelWidth : 0u,m ? m->TexelHeight : 0u,
++                desc->MipLevels,desc->ArraySize,desc->BindFlags,desc->MiscFlags,unsigned(desc->Usage),desc->MapFlags,
++                desc->pPrimaryDesc ? 1u : 0u,engine_layout_resource(*desc) ? 1u : 0u,(unsigned long)GetCurrentThreadId());
++        }
+         if (engine_layout_resource(*desc)) {
+             create_engine_layout(owner,*desc,reinterpret_cast<HANDLE>(runtimeHandle.handle),*s,wddm2_0); return;
+         }
 diff --git a/driver/umd/dxvk/ddi-video-decoder.inl b/driver/umd/dxvk/ddi-video-decoder.inl
 new file mode 100644
-index 00000000..1dc72775
+index 00000000..d0b251fa
 --- /dev/null
 +++ b/driver/umd/dxvk/ddi-video-decoder.inl
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,164 @@
 +// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 +// The decoder entries of ddi-video.cpp: H.264 on the CPU, for GeForceNOW.exe only.
 +//
@@ -16,15 +55,6 @@ index 00000000..1dc72775
 +constexpr UINT kShortSlice=10,kLongSlice=UINT(sizeof(DXVA_Slice_H264_Long));
 +struct DdiVideoDecoder { SwVideoDecoder *object=nullptr; bool in_frame=false,failed=false; };
 +struct DdiVideoDecoderOutputView { ID3D11Texture2D *texture=nullptr; UINT slice=0; };
-+bool software_decoder_image() {
-+    static const bool match=[] {
-+        wchar_t path[1024]; const DWORD n=GetModuleFileNameW(nullptr,path,1024);
-+        if (!n || n>=1024) return false;
-+        const wchar_t *name=path; for (const wchar_t *p=path;*p;++p) if (*p==L'\\' || *p==L'/') name=p+1;
-+        return _wcsicmp(name,L"geforcenow.exe")==0;
-+    }();
-+    return match;
-+}
 +const SwDecoderModule *software_decoder() {
 +    if (!software_decoder_image()) return nullptr;
 +    static const SwDecoderModule *module=[]() -> const SwDecoderModule * {
@@ -244,18 +274,49 @@ index 1051c617..f676ca7d 100644
  // the empty one: zero bytes of every kind.
  void APIENTRY query_video_capabilities(D3D10DDI_HDEVICE,D3DWDDM2_0DDI_VIDEO_CAPABILITY_QUERY,UINT size,VOID *data) {
 diff --git a/driver/umd/dxvk/runtime-surface-allocation.cpp b/driver/umd/dxvk/runtime-surface-allocation.cpp
-index f5b945e7..82f5ee31 100644
+index f5b945e7..f01e9f05 100644
 --- a/driver/umd/dxvk/runtime-surface-allocation.cpp
 +++ b/driver/umd/dxvk/runtime-surface-allocation.cpp
-@@ -1,6 +1,7 @@
+@@ -1,10 +1,38 @@
  // SPDX-License-Identifier: MIT
  #include "runtime-surface-allocation.h"
  #include "runtime-surface-format.h"
 +#include "diagnostics.h"
++#include "adapter-presence.h"
  #include "../../contract/bc250_hosted_va.h"
  #include "../../contract/bc250_shared_resource_alloc.h"
  #include <cstring>
-@@ -170,14 +171,26 @@ HRESULT map_runtime_surface(RuntimeDevice &device,const SurfacePagingQueue &queu
+ namespace bc250::umd {
++namespace {
++// The video memory budgets of this process at the first residency failure: one line for each adapter and group.
++void note_memory_budgets() {
++    static std::atomic_uint once{1};
++    unsigned expected=1; if (!once.compare_exchange_strong(expected,0)) return;
++    const auto &kmt=system_adapter_presence_kmt();
++    const HMODULE gdi=GetModuleHandleW(L"gdi32.dll");
++    const auto query=gdi ? reinterpret_cast<PFND3DKMT_QUERYVIDEOMEMORYINFO>(
++        reinterpret_cast<void *>(GetProcAddress(gdi,"D3DKMTQueryVideoMemoryInfo"))) : nullptr;
++    if (!query || !kmt.enum_adapters2 || !kmt.close_adapter) return;
++    D3DKMT_ADAPTERINFO list[kAdapterPresenceListSize]{};
++    D3DKMT_ENUMADAPTERS2 enumeration{}; enumeration.NumAdapters=kAdapterPresenceListSize; enumeration.pAdapters=list;
++    if (kmt.enum_adapters2(&enumeration)<0 || enumeration.NumAdapters>kAdapterPresenceListSize) return;
++    static std::atomic_uint notes{16};
++    for (ULONG i=0;i<enumeration.NumAdapters;++i) {
++        for (const auto group:{D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL,D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL}) {
++            D3DKMT_QUERYVIDEOMEMORYINFO q{}; q.hAdapter=list[i].hAdapter; q.MemorySegmentGroup=group;
++            const auto result=query(&q);
++            device_life_note(notes,"BC250 budget: adapter=%lu %s status=%08X budget=%llu usage=%llu reservation=%llu available=%llu\n",
++                i,group==D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL ? "local" : "non-local",unsigned(result),(unsigned long long)q.Budget,
++                (unsigned long long)q.CurrentUsage,(unsigned long long)q.CurrentReservation,(unsigned long long)q.AvailableForReservation);
++        }
++        D3DKMT_CLOSEADAPTER close{}; close.hAdapter=list[i].hAdapter; (void)kmt.close_adapter(&close);
++    }
++}
++}
+ // E26R v2 resource-group ABI, consumed by KMD wddm.c resource-private parser.
+ struct ResourcePrivate { UINT magic,version,shared,access; };
+ static_assert(sizeof(ResourcePrivate)==16);
+@@ -170,14 +198,27 @@ HRESULT map_runtime_surface(RuntimeDevice &device,const SurfacePagingQueue &queu
      map.MinimumAddress=BC250_HOSTED_VA_MIN; map.MaximumAddress=BC250_HOSTED_VA_MAX;
      map.SizeInPages=rounded/4096; map.Protection.Write=1;
      HRESULT hr=device.KTCallbacks.pfnMapGpuVirtualAddressCb(device.hDevice,&map);
@@ -279,6 +340,7 @@ index f5b945e7..82f5ee31 100644
 +    if (FAILED(hr) && hr!=E_PENDING) { // Mapping retained for cleanup.
 +        device_life_note(mapNotes,"BC250 surface MakeResident failed: hr=%08X allocation=%u bytes=%llu trim=%llu\n",
 +            unsigned(hr),unsigned(allocation),(unsigned long long)rounded,(unsigned long long)resident.NumBytesToTrim);
++        note_memory_budgets();
 +        return hr;
 +    }
      // The output fence is defined only for E_PENDING. S_OK needs no new wait.
@@ -286,10 +348,10 @@ index f5b945e7..82f5ee31 100644
          if (!resident.PagingFenceValue) return E_FAIL;
 diff --git a/driver/umd/dxvk/sw-video-decoder.h b/driver/umd/dxvk/sw-video-decoder.h
 new file mode 100644
-index 00000000..6111cd9c
+index 00000000..014e8844
 --- /dev/null
 +++ b/driver/umd/dxvk/sw-video-decoder.h
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,129 @@
 +// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 +// A D3D11 H.264 decoder on the CPU: the D3D11 half. It reads the DXVA buffers of the application, calls
 +// amdgpu_wddm_swh264.dll, and uploads the NV12 picture into the output texture. Public D3D11 types only, so it
@@ -303,6 +365,16 @@ index 00000000..6111cd9c
 +#include "swh264_abi.h"
 +namespace bc250::umd {
 +inline constexpr UINT kSwDecodeMaxWidth=1920,kSwDecodeMaxHeight=1088;
++// The one application that gets the decoder (ddi-video-decoder.inl) and its shared NV12 in video memory (ddi-resource.cpp).
++inline bool software_decoder_image() {
++    static const bool match=[] {
++        wchar_t path[1024]; const DWORD n=GetModuleFileNameW(nullptr,path,1024);
++        if (!n || n>=1024) return false;
++        const wchar_t *name=path; for (const wchar_t *p=path;*p;++p) if (*p==L'\\' || *p==L'/') name=p+1;
++        return _wcsicmp(name,L"geforcenow.exe")==0;
++    }();
++    return match;
++}
 +enum class DecodeBuffer { PictureParameters,QuantMatrix,SliceControl,Bitstream };
 +class SwDecoderModule {                       // process lifetime: never unloaded, its threads belong to open decoders
 +public:
