@@ -1,0 +1,62 @@
+# Personal test build of the Direct3D 11 shell of Nagi with the software H.264 decoder. Not an official release.
+name: bc250-h264 test build
+on:
+  push:
+    branches: [bc250-h264]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: recipe }
+      - name: Sources of 0.7.216.122-tester.39v10
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          New-Item -ItemType Directory -Force C:\w | Out-Null; Set-Location C:\w
+          function Get-Commit($url,$dir,$sha) { git init -q $dir; git -C $dir remote add o $url; git -C $dir fetch -q --depth 1 o $sha; if ($LASTEXITCODE) { throw $dir }; git -C $dir checkout -q FETCH_HEAD; if ($LASTEXITCODE) { throw $dir } }
+          Get-Commit https://github.com/D-Ogi/amdgpu-wddm nagi e5210d3a93f61b0c64e2f0c20817f640b3ab3b44
+          Get-Commit https://github.com/D-Ogi/dxvk dxvk f24e49d1fa5a0e3b6c9068d3506302305eafd0e8
+          git -C dxvk submodule update -q --init --depth 1 --recursive
+          if ($LASTEXITCODE) { throw 'submodules' }
+          $p=(Resolve-Path "$env:GITHUB_WORKSPACE\recipe\.github\workflows\bc250-h264.patch").Path
+          [IO.File]::WriteAllText('C:\w\p.patch',([IO.File]::ReadAllText($p) -replace "`r`n","`n"))
+          git -C nagi apply --stat --apply C:\w\p.patch
+          if ($LASTEXITCODE) { throw 'patch' }
+      - name: WDK headers (NuGet, Microsoft)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $id='microsoft.windows.wdk.x64'; $base="https://api.nuget.org/v3-flatcontainer/$id"
+          $v=(Invoke-RestMethod "$base/index.json").versions | Where-Object { $_ -match '^10\.0\.26100\.\d+$' } | Sort-Object { [version]$_ } | Select-Object -Last 1
+          "WDK $v"; $d="C:\w\toolchain\nuget\$id"; New-Item -ItemType Directory -Force $d | Out-Null
+          Invoke-WebRequest "$base/$v/$id.$v.nupkg" -OutFile C:\w\wdk.zip; Expand-Archive C:\w\wdk.zip $d
+          Get-ChildItem $d -Recurse -Filter d3d10umddi.h | ForEach-Object FullName
+      - name: Build the shell
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          # The compile and link part of build-umd-dxvk.ps1, unchanged. The gates before it need files that are not public.
+          $t='C:\w\nagi\tools\build'; $s=Get-Content "$t\build-umd-dxvk.ps1"
+          $a=($s | Select-String -SimpleMatch 'New-Item -ItemType Directory -Force $OutputDir | Out-Null' | Select-Object -First 1).LineNumber
+          $b=($s | Select-String -SimpleMatch '$saved=Save-ProcessEnvironment' | Select-Object -First 1).LineNumber
+          $c=($s | Select-String -SimpleMatch '} finally { Restore-ProcessEnvironment $saved }' | Select-Object -First 1).LineNumber
+          $s[0..($a-1)]+$s[($b-1)..($c-1)] | Set-Content "$t\bc250-compile.ps1" -Encoding utf8
+          $env:BC250_ROOT='C:\w'
+          & "$t\bc250-compile.ps1" -DxvkSource C:\w\dxvk -OutputDir C:\w\out -Compiler msvc -MsvcReason 'personal test build' *>&1 | Tee-Object C:\w\build.log
+          if (!(Test-Path C:\w\out\amdgpu_wddm_d3d11.dll)) { throw 'no DLL' }
+          Get-FileHash C:\w\out\amdgpu_wddm_d3d11.dll | Format-List
+      - name: Errors
+        if: failure()
+        shell: pwsh
+        run: if (Test-Path C:\w\build.log) { Select-String -Path C:\w\build.log -Pattern 'error|fatal|throw' | Select-Object -First 60 | ForEach-Object { $_.Line; "::error::$($_.Line)" } }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bc250-h264-d3d11
+          path: C:\w\out\amdgpu_wddm_d3d11.dll

@@ -1,0 +1,402 @@
+diff --git a/driver/umd/dxvk/ddi-video-decoder.inl b/driver/umd/dxvk/ddi-video-decoder.inl
+new file mode 100644
+index 00000000..1dc72775
+--- /dev/null
++++ b/driver/umd/dxvk/ddi-video-decoder.inl
+@@ -0,0 +1,173 @@
++// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
++// The decoder entries of ddi-video.cpp: H.264 on the CPU, for GeForceNOW.exe only.
++//
++// The VCN block of this GPU is not driven, so every other process keeps the old answer: no profile. GeForce NOW has
++// no software decoder of its own and refuses a GPU without a DXVA H.264 profile (0xC0F1103F). For that one image,
++// and only when amdgpu_wddm_swh264.dll is beside this DLL, the shell reports one profile: H.264 VLD without film
++// grain, NV12, up to 1920x1088, progressive. Removing the DLL turns the feature off.
++constexpr GUID kH264VldNoFgt={0x1b81be68,0xa0c7,0x11d3,{0xb9,0x84,0x00,0xc0,0x4f,0x2e,0x73,0xc5}};
++constexpr GUID kNoEncrypt={0x1b81bed0,0xa0c7,0x11d3,{0xb9,0x84,0x00,0xc0,0x4f,0x2e,0x73,0xc5}};
++constexpr UINT kShortSlice=10,kLongSlice=UINT(sizeof(DXVA_Slice_H264_Long));
++struct DdiVideoDecoder { SwVideoDecoder *object=nullptr; bool in_frame=false,failed=false; };
++struct DdiVideoDecoderOutputView { ID3D11Texture2D *texture=nullptr; UINT slice=0; };
++bool software_decoder_image() {
++    static const bool match=[] {
++        wchar_t path[1024]; const DWORD n=GetModuleFileNameW(nullptr,path,1024);
++        if (!n || n>=1024) return false;
++        const wchar_t *name=path; for (const wchar_t *p=path;*p;++p) if (*p==L'\\' || *p==L'/') name=p+1;
++        return _wcsicmp(name,L"geforcenow.exe")==0;
++    }();
++    return match;
++}
++const SwDecoderModule *software_decoder() {
++    if (!software_decoder_image()) return nullptr;
++    static const SwDecoderModule *module=[]() -> const SwDecoderModule * {
++        HMODULE self=nullptr;
++        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++            reinterpret_cast<LPCWSTR>(&software_decoder_image),&self)) return nullptr;
++        const auto &m=SwDecoderModule::get(self);
++        char line[96]; std::snprintf(line,sizeof(line),"BC250 video: software H.264 decoder %s\n",m.ok() ? "on" : "off (no amdgpu_wddm_swh264.dll)");
++        OutputDebugStringA(line); amdgpu_wddm_log::print("%s",line);
++        return m.ok() ? &m : nullptr;
++    }();
++    return module;
++}
++bool decoder_desc_admitted(const D3D11_1DDI_VIDEO_DECODER_DESC *d) {
++    return d && software_decoder() && IsEqualGUID(d->Guid,kH264VldNoFgt) && d->OutputFormat==DXGI_FORMAT_NV12 &&
++        d->SampleWidth && d->SampleHeight && d->SampleWidth<=kSwDecodeMaxWidth && d->SampleHeight<=kSwDecodeMaxHeight;
++}
++void APIENTRY decoder_profile_count(D3D10DDI_HDEVICE,UINT *count) { if (count) *count=software_decoder() ? 1 : 0; }
++void APIENTRY decoder_profile(D3D10DDI_HDEVICE,UINT index,GUID *profile) {
++    if (profile) *profile=!index && software_decoder() ? kH264VldNoFgt : GUID{};
++}
++void APIENTRY check_decoder_format(D3D10DDI_HDEVICE,const GUID *profile,DXGI_FORMAT format,BOOL *supported) {
++    if (supported) *supported=profile && format==DXGI_FORMAT_NV12 && software_decoder() && IsEqualGUID(*profile,kH264VldNoFgt) ? TRUE : FALSE;
++}
++void APIENTRY decoder_config_count(D3D10DDI_HDEVICE,const D3D11_1DDI_VIDEO_DECODER_DESC *desc,UINT *count) {
++    if (count) *count=decoder_desc_admitted(desc) ? 2 : 0;
++}
++// ConfigBitstreamRaw 2 is the short slice record and 1 the long one. The decoder parses the slice headers itself and
++// reads from both only the three members that they share.
++void APIENTRY decoder_config(D3D10DDI_HDEVICE,const D3D11_1DDI_VIDEO_DECODER_DESC *desc,UINT index,D3D11_1DDI_VIDEO_DECODER_CONFIG *config) {
++    if (!config) return;
++    *config=D3D11_1DDI_VIDEO_DECODER_CONFIG{};
++    if (index>1 || !decoder_desc_admitted(desc)) return;
++    config->guidConfigBitstreamEncryption=config->guidConfigMBcontrolEncryption=config->guidConfigResidDiffEncryption=kNoEncrypt;
++    config->ConfigBitstreamRaw=index ? 1 : 2;
++    config->ConfigMinRenderTargetBuffCount=3;
++}
++void APIENTRY decoder_buffer_type_count(D3D10DDI_HDEVICE,const D3D11_1DDI_VIDEO_DECODER_DESC *desc,UINT *count) {
++    if (count) *count=decoder_desc_admitted(desc) ? 4 : 0;
++}
++void APIENTRY decoder_buffer_info(D3D10DDI_HDEVICE,const D3D11_1DDI_VIDEO_DECODER_DESC *desc,UINT index,D3D11_1DDI_VIDEO_DECODER_BUFFER_INFO *info) {
++    if (!info) return;
++    *info=D3D11_1DDI_VIDEO_DECODER_BUFFER_INFO{};
++    if (index>3 || !decoder_desc_admitted(desc)) return;
++    static constexpr struct { D3D11_1DDI_VIDEO_DECODER_BUFFER_TYPE type; UINT size; } rows[4]={
++        {D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS,4096},{D3D11_1DDI_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX,4096},
++        {D3D11_1DDI_VIDEO_DECODER_BUFFER_SLICE_CONTROL,1u<<20},{D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM,4u<<20}};
++    // NOT MEASURED: the reference page describes Usage as the video usage and the member's use as a resource usage is
++    // an assumption. sw-video-decoder.h reads a buffer with or without CPU read access.
++    info->Type=rows[index].type; info->Size=rows[index].size; info->Usage=D3D10_DDI_USAGE_DYNAMIC;
++}
++SIZE_T APIENTRY decoder_size(D3D10DDI_HDEVICE,const D3D11_1DDIARG_CREATEVIDEODECODER *) { return sizeof(DdiVideoDecoder); }
++HRESULT APIENTRY decoder_create(D3D10DDI_HDEVICE h,const D3D11_1DDIARG_CREATEVIDEODECODER *args,D3D11_1DDI_HDECODE handle,D3D11_1DDI_HRTDECODE) {
++    auto *s=static_cast<DdiVideoDecoder *>(handle.pDrvPrivate);
++    if (s) *s=DdiVideoDecoder{};
++    if (!s || !args || !decoder_desc_admitted(&args->Desc) || (args->Config.ConfigBitstreamRaw!=1 && args->Config.ConfigBitstreamRaw!=2))
++        return ddi_status_note("CreateVideoDecoder",refusal("CreateVideoDecoder"),DdiInputs("software-decoder=%u",software_decoder() ? 1u : 0u));
++    return video_entry(h,"CreateVideoDecoder",E_OUTOFMEMORY,[&](DeviceOwner &,ID3D11DeviceContext4 &) -> HRESULT {
++        auto object=std::make_unique<SwVideoDecoder>(*software_decoder(),args->Desc.SampleWidth,args->Desc.SampleHeight,
++            args->Config.ConfigBitstreamRaw==2 ? kShortSlice : kLongSlice);
++        if (!object->open()) return E_OUTOFMEMORY;
++        s->object=object.release();
++        return S_OK;
++    });
++}
++void APIENTRY decoder_destroy(D3D10DDI_HDEVICE h,D3D11_1DDI_HDECODE handle) {
++    auto *s=static_cast<DdiVideoDecoder *>(handle.pDrvPrivate);
++    if (!s || !s->object) return;
++    enter_context(h,[&](ID3D11DeviceContext4 &) { delete s->object; s->object=nullptr; });
++}
++HRESULT APIENTRY decoder_extension(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE,const D3D11_1DDIARG_VIDEODECODEREXTENSION *) {
++    return ddi_status_note("VideoDecoderExtension",refusal("VideoDecoderExtension"),DdiInputs("extensions=0"));
++}
++HRESULT APIENTRY decoder_begin(D3D10DDI_HDEVICE h,D3D11_1DDI_HDECODE handle,const D3D11_1DDIARG_VIDEODECODERBEGINFRAME *args) {
++    auto *s=static_cast<DdiVideoDecoder *>(handle.pDrvPrivate);
++    auto *view=args ? static_cast<DdiVideoDecoderOutputView *>(args->hOutputView.pDrvPrivate) : nullptr;
++    if (!s || !s->object || !view || !view->texture || args->ContentKeySize)
++        return ddi_status_note("VideoDecoderBeginFrame",refusal("VideoDecoderBeginFrame"),DdiInputs("decoder=%u view=%u",s && s->object ? 1u : 0u,view && view->texture ? 1u : 0u));
++    return video_entry(h,"VideoDecoderBeginFrame",E_OUTOFMEMORY,[&](DeviceOwner &,ID3D11DeviceContext4 &) -> HRESULT {
++        s->object->begin(view->texture,view->slice); s->in_frame=true; s->failed=false; return S_OK;
++    });
++}
++std::atomic_uint decoder_failure_notes{16};
++void APIENTRY decoder_end(D3D10DDI_HDEVICE h,D3D11_1DDI_HDECODE handle) {
++    auto *s=static_cast<DdiVideoDecoder *>(handle.pDrvPrivate);
++    if (!s || !s->object || !s->in_frame) return;
++    s->in_frame=false;
++    if (s->failed) return;
++    enter_context(h,[&](ID3D11DeviceContext4 &context) {
++        int code=0; const HRESULT hr=s->object->end(context,code);
++        if (SUCCEEDED(hr)) return;
++        // A picture that does not decode keeps the old content of its surface. A lost packet must not remove the device.
++        unsigned count=decoder_failure_notes.load(std::memory_order_relaxed);
++        while (count && !decoder_failure_notes.compare_exchange_weak(count,count-1,std::memory_order_relaxed)) {}
++        if (!count) return;
++        char line[128]; std::snprintf(line,sizeof(line),"BC250 video: software decode failed hr=%08X code=%d\n",unsigned(hr),code);
++        OutputDebugStringA(line); amdgpu_wddm_log::print("%s",line);
++    });
++}
++template<typename Buffer> HRESULT decoder_submit_buffers(D3D10DDI_HDEVICE h,D3D11_1DDI_HDECODE handle,UINT count,const Buffer *buffers,const char *entry) {
++    auto *s=static_cast<DdiVideoDecoder *>(handle.pDrvPrivate);
++    if (!s || !s->object || !s->in_frame || !buffers || !count)
++        return ddi_status_note(entry,refusal(entry),DdiInputs("decoder=%u buffers=%u",s && s->object ? 1u : 0u,count));
++    return video_entry(h,entry,E_OUTOFMEMORY,[&](DeviceOwner &owner,ID3D11DeviceContext4 &context) -> HRESULT {
++        for (UINT i=0;i<count;++i) {
++            const auto &b=buffers[i];
++            DecodeBuffer type;
++            switch (b.BufferType) {
++            case D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS: type=DecodeBuffer::PictureParameters; break;
++            case D3D11_1DDI_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX: type=DecodeBuffer::QuantMatrix; break;
++            case D3D11_1DDI_VIDEO_DECODER_BUFFER_SLICE_CONTROL: type=DecodeBuffer::SliceControl; break;
++            case D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM: type=DecodeBuffer::Bitstream; break;
++            default: continue;
++            }
++            auto *r=static_cast<DdiResource *>(b.hResource.pDrvPrivate);
++            if (b.IVSize || !r || !r->object || FAILED(s->object->add(*owner.device(),context,type,r->object,b.DataOffset,b.DataSize))) { s->failed=true; return E_OUTOFMEMORY; }
++        }
++        if (FAILED(s->object->commit())) { s->failed=true; return E_OUTOFMEMORY; }
++        return S_OK;
++    });
++}
++HRESULT APIENTRY decoder_submit(D3D10DDI_HDEVICE h,D3D11_1DDI_HDECODE decode,UINT count,const D3D11_1DDI_VIDEO_DECODER_BUFFER_DESC *buffers) {
++    return decoder_submit_buffers(h,decode,count,buffers,"VideoDecoderSubmitBuffers");
++}
++HRESULT APIENTRY decoder_submit1(D3D10DDI_HDEVICE h,D3D11_1DDI_HDECODE decode,UINT count,const D3DWDDM2_0DDI_VIDEO_DECODER_BUFFER_DESC1 *buffers) {
++    return decoder_submit_buffers(h,decode,count,buffers,"VideoDecoderSubmitBuffers1");
++}
++SIZE_T APIENTRY decoder_view_size(D3D10DDI_HDEVICE,const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW *) { return sizeof(DdiVideoDecoderOutputView); }
++HRESULT APIENTRY decoder_view_create(D3D10DDI_HDEVICE h,const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW *args,
++    D3D11_1DDI_HVIDEODECODEROUTPUTVIEW handle,D3D11_1DDI_HRTVIDEODECODEROUTPUTVIEW) {
++    auto *s=static_cast<DdiVideoDecoderOutputView *>(handle.pDrvPrivate);
++    if (s) *s=DdiVideoDecoderOutputView{};
++    if (!s || !args || !software_decoder() || !IsEqualGUID(args->DecodeProfile,kH264VldNoFgt) || args->MipSlice || args->ArraySize>1)
++        return ddi_status_note("CreateVideoDecoderOutputView",refusal("CreateVideoDecoderOutputView"),DdiInputs("software-decoder=%u",software_decoder() ? 1u : 0u));
++    return video_entry(h,"CreateVideoDecoderOutputView",E_OUTOFMEMORY,[&](DeviceOwner &,ID3D11DeviceContext4 &) -> HRESULT {
++        auto *r=static_cast<DdiResource *>(args->hDrvResource.pDrvPrivate);
++        D3D11_RESOURCE_DIMENSION dimension{};
++        if (!r || !r->object) return E_OUTOFMEMORY;
++        r->object->GetType(&dimension);
++        if (dimension!=D3D11_RESOURCE_DIMENSION_TEXTURE2D) return E_OUTOFMEMORY;
++        auto *texture=static_cast<ID3D11Texture2D *>(r->object);
++        D3D11_TEXTURE2D_DESC d{}; texture->GetDesc(&d);
++        if (d.Format!=DXGI_FORMAT_NV12 || args->FirstArraySlice>=d.ArraySize) return E_OUTOFMEMORY;
++        texture->AddRef(); s->texture=texture; s->slice=args->FirstArraySlice;
++        return S_OK;
++    });
++}
++void APIENTRY decoder_view_destroy(D3D10DDI_HDEVICE h,D3D11_1DDI_HVIDEODECODEROUTPUTVIEW handle) {
++    auto *s=static_cast<DdiVideoDecoderOutputView *>(handle.pDrvPrivate);
++    if (!s || !s->texture) return;
++    enter_context(h,[&](ID3D11DeviceContext4 &) { s->texture->Release(); s->texture=nullptr; });
++}
+diff --git a/driver/umd/dxvk/ddi-video.cpp b/driver/umd/dxvk/ddi-video.cpp
+index 5f6f6e52..01dfb799 100644
+--- a/driver/umd/dxvk/ddi-video.cpp
++++ b/driver/umd/dxvk/ddi-video.cpp
+@@ -3,6 +3,9 @@
+ #include "ddi-video.h"
+ #include "ddi-resource.h"
+ #include "ddi-status-note.h"
++#include "sw-video-decoder.h"
++#include <dxva.h>
++#include <memory>
+ #include <cstddef>
+ #include <cstring>
+ #include <vector>
+@@ -196,36 +199,8 @@ void note_space(const char *entry,D3DDDI_COLOR_SPACE_TYPE space) {
+ }
+ std::atomic_uint video_subobject_notes{8};
+ 
+-// ---- The decoder: none. The answers say so before any create.
+-void APIENTRY decoder_profile_count(D3D10DDI_HDEVICE,UINT *count) { if (count) *count=0; }
+-void APIENTRY decoder_profile(D3D10DDI_HDEVICE,UINT,GUID *profile) { if (profile) *profile=GUID{}; }
+-void APIENTRY check_decoder_format(D3D10DDI_HDEVICE,const GUID *,DXGI_FORMAT,BOOL *supported) { if (supported) *supported=FALSE; }
+-void APIENTRY decoder_config_count(D3D10DDI_HDEVICE,const D3D11_1DDI_VIDEO_DECODER_DESC *,UINT *count) { if (count) *count=0; }
+-void APIENTRY decoder_config(D3D10DDI_HDEVICE,const D3D11_1DDI_VIDEO_DECODER_DESC *,UINT,D3D11_1DDI_VIDEO_DECODER_CONFIG *config) {
+-    if (config) *config=D3D11_1DDI_VIDEO_DECODER_CONFIG{};
+-}
+-void APIENTRY decoder_buffer_type_count(D3D10DDI_HDEVICE,const D3D11_1DDI_VIDEO_DECODER_DESC *,UINT *count) { if (count) *count=0; }
+-void APIENTRY decoder_buffer_info(D3D10DDI_HDEVICE,const D3D11_1DDI_VIDEO_DECODER_DESC *,UINT,D3D11_1DDI_VIDEO_DECODER_BUFFER_INFO *info) {
+-    if (info) *info=D3D11_1DDI_VIDEO_DECODER_BUFFER_INFO{};
+-}
+-SIZE_T APIENTRY decoder_size(D3D10DDI_HDEVICE,const D3D11_1DDIARG_CREATEVIDEODECODER *) { return sizeof(void *); }
+-HRESULT APIENTRY decoder_create(D3D10DDI_HDEVICE,const D3D11_1DDIARG_CREATEVIDEODECODER *,D3D11_1DDI_HDECODE,D3D11_1DDI_HRTDECODE) {
+-    return ddi_status_note("CreateVideoDecoder",refusal("CreateVideoDecoder"),DdiInputs("profiles=0"));
+-}
+-void APIENTRY decoder_destroy(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE) {}
+-HRESULT APIENTRY decoder_extension(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE,const D3D11_1DDIARG_VIDEODECODEREXTENSION *) {
+-    return ddi_status_note("VideoDecoderExtension",refusal("VideoDecoderExtension"),DdiInputs("profiles=0"));
+-}
+-HRESULT APIENTRY decoder_begin(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE,const D3D11_1DDIARG_VIDEODECODERBEGINFRAME *) {
+-    return ddi_status_note("VideoDecoderBeginFrame",refusal("VideoDecoderBeginFrame"),DdiInputs("profiles=0"));
+-}
+-void APIENTRY decoder_end(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE) {}
+-HRESULT APIENTRY decoder_submit(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE,UINT,const D3D11_1DDI_VIDEO_DECODER_BUFFER_DESC *) {
+-    return ddi_status_note("VideoDecoderSubmitBuffers",refusal("VideoDecoderSubmitBuffers"),DdiInputs("profiles=0"));
+-}
+-HRESULT APIENTRY decoder_submit1(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE,UINT,const D3DWDDM2_0DDI_VIDEO_DECODER_BUFFER_DESC1 *) {
+-    return ddi_status_note("VideoDecoderSubmitBuffers1",refusal("VideoDecoderSubmitBuffers1"),DdiInputs("profiles=0"));
+-}
++// ---- The decoder: none, except on the CPU for one application (ddi-video-decoder.inl).
++#include "ddi-video-decoder.inl"
+ HRESULT APIENTRY decoder_handle(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE,HANDLE *handle) {
+     if (handle) *handle=nullptr;
+     return ddi_status_note("VideoDecoderGetHandle",refusal("VideoDecoderGetHandle"),DdiInputs("profiles=0"));
+@@ -238,12 +213,6 @@ HRESULT APIENTRY decoder_update_downsampling(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE
+     D3DDDI_COLOR_SPACE_TYPE) {
+     return ddi_status_note("VideoDecoderUpdateDownsampling",refusal("VideoDecoderUpdateDownsampling"),DdiInputs("profiles=0"));
+ }
+-SIZE_T APIENTRY decoder_view_size(D3D10DDI_HDEVICE,const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW *) { return sizeof(void *); }
+-HRESULT APIENTRY decoder_view_create(D3D10DDI_HDEVICE,const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW *,
+-    D3D11_1DDI_HVIDEODECODEROUTPUTVIEW,D3D11_1DDI_HRTVIDEODECODEROUTPUTVIEW) {
+-    return ddi_status_note("CreateVideoDecoderOutputView",refusal("CreateVideoDecoderOutputView"),DdiInputs("profiles=0"));
+-}
+-void APIENTRY decoder_view_destroy(D3D10DDI_HDEVICE,D3D11_1DDI_HVIDEODECODEROUTPUTVIEW) {}
+ // The capability queries of WDDM 2.0 are all decoder queries (downsampling, decoder caps, histogram). The answer is
+ // the empty one: zero bytes of every kind.
+ void APIENTRY query_video_capabilities(D3D10DDI_HDEVICE,D3DWDDM2_0DDI_VIDEO_CAPABILITY_QUERY,UINT size,VOID *data) {
+diff --git a/driver/umd/dxvk/sw-video-decoder.h b/driver/umd/dxvk/sw-video-decoder.h
+new file mode 100644
+index 00000000..6111cd9c
+--- /dev/null
++++ b/driver/umd/dxvk/sw-video-decoder.h
+@@ -0,0 +1,119 @@
++// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
++// A D3D11 H.264 decoder on the CPU: the D3D11 half. It reads the DXVA buffers of the application, calls
++// amdgpu_wddm_swh264.dll, and uploads the NV12 picture into the output texture. Public D3D11 types only, so it
++// builds and runs outside the driver as well (test/bridge_test.cpp).
++#pragma once
++#include <windows.h>
++#include <d3d11.h>
++#include <algorithm>
++#include <cstring>
++#include <vector>
++#include "swh264_abi.h"
++namespace bc250::umd {
++inline constexpr UINT kSwDecodeMaxWidth=1920,kSwDecodeMaxHeight=1088;
++enum class DecodeBuffer { PictureParameters,QuantMatrix,SliceControl,Bitstream };
++class SwDecoderModule {                       // process lifetime: never unloaded, its threads belong to open decoders
++public:
++    bc250_swh264_open_fn open=nullptr; bc250_swh264_decode_fn decode=nullptr; bc250_swh264_close_fn close=nullptr;
++    static const SwDecoderModule &get(HMODULE beside) { static const SwDecoderModule m(beside); return m; }
++    bool ok() const { return open && decode && close; }
++private:
++    explicit SwDecoderModule(HMODULE beside) {
++        // The full path beside the driver DLL. A bare name would search the application's folder first.
++        wchar_t path[1024]; const DWORD n=GetModuleFileNameW(beside,path,1024);
++        if (!n || n>=1000) return;
++        wchar_t *slash=nullptr; for (wchar_t *p=path;*p;++p) if (*p==L'\\' || *p==L'/') slash=p;
++        if (!slash) return;
++        static const wchar_t name[]=L"amdgpu_wddm_swh264.dll";
++        if (size_t(slash+1-path)+sizeof(name)/sizeof(name[0])>1024) return;
++        std::memcpy(slash+1,name,sizeof(name));
++        const HMODULE m=LoadLibraryExW(path,nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
++        if (!m) return;
++        const auto abi=reinterpret_cast<bc250_swh264_abi_fn>(reinterpret_cast<void *>(GetProcAddress(m,"bc250_swh264_abi")));
++        if (!abi || abi()!=BC250_SWH264_ABI) return;
++        open=reinterpret_cast<bc250_swh264_open_fn>(reinterpret_cast<void *>(GetProcAddress(m,"bc250_swh264_open")));
++        decode=reinterpret_cast<bc250_swh264_decode_fn>(reinterpret_cast<void *>(GetProcAddress(m,"bc250_swh264_decode")));
++        close=reinterpret_cast<bc250_swh264_close_fn>(reinterpret_cast<void *>(GetProcAddress(m,"bc250_swh264_close")));
++    }
++};
++class SwVideoDecoder {
++public:
++    SwVideoDecoder(const SwDecoderModule &module,UINT width,UINT height,UINT sliceStride)
++        : module_(module),width_((width+15)&~15u),height_((height+15)&~15u),stride_(sliceStride) {}
++    ~SwVideoDecoder() { if (decoder_) module_.close(decoder_); if (staging_) staging_->Release(); }
++    SwVideoDecoder(const SwVideoDecoder &)=delete;
++    SwVideoDecoder &operator=(const SwVideoDecoder &)=delete;
++    bool open() {
++        SYSTEM_INFO si{}; GetSystemInfo(&si);
++        decoder_=module_.ok() ? module_.open(int(std::clamp<DWORD>(si.dwNumberOfProcessors/2,1,8))) : nullptr;
++        return decoder_!=nullptr;
++    }
++    void begin(ID3D11Texture2D *target,UINT slice) { target_=target; slice_=slice; pic_.clear(); qm_.clear(); slices_.clear(); bits_.clear(); }
++    // One buffer of a SubmitDecoderBuffers call. The slice records of a later call are moved to their place in bits_.
++    HRESULT add(ID3D11Device &device,ID3D11DeviceContext &context,DecodeBuffer type,ID3D11Resource *source,UINT offset,UINT bytes) {
++        if (!target_ || !source || !bytes) return E_INVALIDARG;
++        auto &to=type==DecodeBuffer::PictureParameters ? pic_ : type==DecodeBuffer::QuantMatrix ? qm_ : type==DecodeBuffer::SliceControl ? pending_slices_ : pending_bits_;
++        return read(device,context,source,offset,bytes,to);
++    }
++    HRESULT commit() {                        // after the last buffer of one submit call
++        if (pending_slices_.empty() && pending_bits_.empty()) return S_OK;
++        if (pending_slices_.size()%stride_) { pending_slices_.clear(); pending_bits_.clear(); return E_INVALIDARG; }
++        for (size_t i=0;i<pending_slices_.size();i+=stride_) {
++            uint32_t at; std::memcpy(&at,&pending_slices_[i],4); at+=uint32_t(bits_.size()); std::memcpy(&pending_slices_[i],&at,4);
++        }
++        slices_.insert(slices_.end(),pending_slices_.begin(),pending_slices_.end());
++        bits_.insert(bits_.end(),pending_bits_.begin(),pending_bits_.end());
++        pending_slices_.clear(); pending_bits_.clear();
++        return S_OK;
++    }
++    // Decodes and uploads. `code` is the status of the DLL, for the log line.
++    HRESULT end(ID3D11DeviceContext &context,int &code) {
++        code=2;
++        if (!target_ || !decoder_ || pic_.empty() || slices_.empty() || bits_.empty()) return E_INVALIDARG;
++        D3D11_TEXTURE2D_DESC d{}; target_->GetDesc(&d);
++        if (d.Format!=DXGI_FORMAT_NV12 || slice_>=d.ArraySize || (d.Width&1) || (d.Height&1)) return E_INVALIDARG;
++        const UINT pitch=d.Width;
++        nv12_.resize(size_t(pitch)*d.Height*3/2);
++        bc250_swh264_job j{};
++        j.size=sizeof(j); j.pic_params=pic_.data(); j.pic_params_bytes=uint32_t(pic_.size());
++        j.qmatrix=qm_.empty() ? nullptr : qm_.data(); j.qmatrix_bytes=uint32_t(qm_.size());
++        j.slices=slices_.data(); j.slice_bytes=uint32_t(slices_.size()); j.slice_stride=stride_;
++        j.bitstream=bits_.data(); j.bitstream_bytes=uint32_t(bits_.size());
++        j.y=nv12_.data(); j.uv=nv12_.data()+size_t(pitch)*d.Height; j.y_pitch=j.uv_pitch=pitch; j.width=d.Width; j.height=d.Height;
++        code=module_.decode(decoder_,&j);
++        if (code) return E_FAIL;
++        context.UpdateSubresource(target_,D3D11CalcSubresource(0,slice_,d.MipLevels),nullptr,nv12_.data(),pitch,0);
++        target_=nullptr;
++        return S_OK;
++    }
++private:
++    HRESULT read(ID3D11Device &device,ID3D11DeviceContext &context,ID3D11Resource *source,UINT offset,UINT bytes,std::vector<uint8_t> &to) {
++        D3D11_RESOURCE_DIMENSION dim{}; source->GetType(&dim);
++        if (dim!=D3D11_RESOURCE_DIMENSION_BUFFER) return E_INVALIDARG;
++        auto *buffer=static_cast<ID3D11Buffer *>(source);
++        D3D11_BUFFER_DESC d{}; buffer->GetDesc(&d);
++        if (offset>d.ByteWidth || bytes>d.ByteWidth-offset) return E_INVALIDARG;
++        ID3D11Resource *readable=source; UINT at=offset;
++        if (!(d.CPUAccessFlags&D3D11_CPU_ACCESS_READ)) { // a dynamic buffer: copy only the used range
++            if (!staging_ || staging_bytes_<bytes) {
++                if (staging_) { staging_->Release(); staging_=nullptr; }
++                D3D11_BUFFER_DESC s{}; s.ByteWidth=staging_bytes_=(std::max(bytes,65536u)+65535)&~65535u; s.Usage=D3D11_USAGE_STAGING; s.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
++                const HRESULT hr=device.CreateBuffer(&s,nullptr,&staging_); if (FAILED(hr)) { staging_=nullptr; return hr; }
++            }
++            const D3D11_BOX box{offset,0,0,offset+bytes,1,1};
++            context.CopySubresourceRegion(staging_,0,0,0,0,source,0,&box);
++            readable=staging_; at=0;
++        }
++        D3D11_MAPPED_SUBRESOURCE m{};
++        const HRESULT hr=context.Map(readable,0,D3D11_MAP_READ,0,&m); if (FAILED(hr)) return hr;
++        const auto *p=static_cast<const uint8_t *>(m.pData)+at;
++        try { to.insert(to.end(),p,p+bytes); } catch (...) { context.Unmap(readable,0); return E_OUTOFMEMORY; }
++        context.Unmap(readable,0);
++        return S_OK;
++    }
++    const SwDecoderModule &module_; UINT width_,height_,stride_;
++    bc250_swh264 *decoder_=nullptr; ID3D11Texture2D *target_=nullptr; UINT slice_=0;
++    ID3D11Buffer *staging_=nullptr; UINT staging_bytes_=0;
++    std::vector<uint8_t> pic_,qm_,slices_,bits_,pending_slices_,pending_bits_,nv12_;
++};
++}
+diff --git a/driver/umd/dxvk/swh264_abi.h b/driver/umd/dxvk/swh264_abi.h
+new file mode 100644
+index 00000000..80751e91
+--- /dev/null
++++ b/driver/umd/dxvk/swh264_abi.h
+@@ -0,0 +1,26 @@
++// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
++// The C ABI of amdgpu_wddm_swh264.dll. No C++ type crosses it, so the DLL and the driver may use different compilers.
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define BC250_SWH264_ABI 1u
++typedef struct bc250_swh264 bc250_swh264;
++// 0 ok, 1 unsupported, 2 bad input, 3 decode error, 4 internal
++typedef struct bc250_swh264_job {
++    uint32_t size;                       // sizeof(bc250_swh264_job)
++    const void *pic_params; uint32_t pic_params_bytes;
++    const void *qmatrix; uint32_t qmatrix_bytes;            // may be null
++    const void *slices; uint32_t slice_bytes,slice_stride;  // DXVA short (10) or long slice records
++    const void *bitstream; uint32_t bitstream_bytes;
++    void *y,*uv; uint32_t y_pitch,uv_pitch,width,height;    // NV12 destination
++} bc250_swh264_job;
++typedef uint32_t (*bc250_swh264_abi_fn)(void);
++typedef bc250_swh264 *(*bc250_swh264_open_fn)(int threads);
++typedef int (*bc250_swh264_decode_fn)(bc250_swh264 *,const bc250_swh264_job *);
++typedef void (*bc250_swh264_close_fn)(bc250_swh264 *);
++#ifdef __cplusplus
++}
++#endif
