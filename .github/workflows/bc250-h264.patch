@@ -274,10 +274,10 @@ index 1051c617..f676ca7d 100644
  // the empty one: zero bytes of every kind.
  void APIENTRY query_video_capabilities(D3D10DDI_HDEVICE,D3DWDDM2_0DDI_VIDEO_CAPABILITY_QUERY,UINT size,VOID *data) {
 diff --git a/driver/umd/dxvk/runtime-surface-allocation.cpp b/driver/umd/dxvk/runtime-surface-allocation.cpp
-index f5b945e7..f01e9f05 100644
+index f5b945e7..6169441c 100644
 --- a/driver/umd/dxvk/runtime-surface-allocation.cpp
 +++ b/driver/umd/dxvk/runtime-surface-allocation.cpp
-@@ -1,10 +1,38 @@
+@@ -1,10 +1,39 @@
  // SPDX-License-Identifier: MIT
  #include "runtime-surface-allocation.h"
  #include "runtime-surface-format.h"
@@ -301,8 +301,9 @@ index f5b945e7..f01e9f05 100644
 +    D3DKMT_ENUMADAPTERS2 enumeration{}; enumeration.NumAdapters=kAdapterPresenceListSize; enumeration.pAdapters=list;
 +    if (kmt.enum_adapters2(&enumeration)<0 || enumeration.NumAdapters>kAdapterPresenceListSize) return;
 +    static std::atomic_uint notes{16};
++    const D3DKMT_MEMORY_SEGMENT_GROUP groups[]={D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL,D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL};
 +    for (ULONG i=0;i<enumeration.NumAdapters;++i) {
-+        for (const auto group:{D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL,D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL}) {
++        for (const D3DKMT_MEMORY_SEGMENT_GROUP group:groups) {
 +            D3DKMT_QUERYVIDEOMEMORYINFO q{}; q.hAdapter=list[i].hAdapter; q.MemorySegmentGroup=group;
 +            const auto result=query(&q);
 +            device_life_note(notes,"BC250 budget: adapter=%lu %s status=%08X budget=%llu usage=%llu reservation=%llu available=%llu\n",
@@ -316,7 +317,7 @@ index f5b945e7..f01e9f05 100644
  // E26R v2 resource-group ABI, consumed by KMD wddm.c resource-private parser.
  struct ResourcePrivate { UINT magic,version,shared,access; };
  static_assert(sizeof(ResourcePrivate)==16);
-@@ -170,14 +198,27 @@ HRESULT map_runtime_surface(RuntimeDevice &device,const SurfacePagingQueue &queu
+@@ -170,14 +199,27 @@ HRESULT map_runtime_surface(RuntimeDevice &device,const SurfacePagingQueue &queu
      map.MinimumAddress=BC250_HOSTED_VA_MIN; map.MaximumAddress=BC250_HOSTED_VA_MAX;
      map.SizeInPages=rounded/4096; map.Protection.Write=1;
      HRESULT hr=device.KTCallbacks.pfnMapGpuVirtualAddressCb(device.hDevice,&map);
