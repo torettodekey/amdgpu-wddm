@@ -178,10 +178,10 @@ index 00000000..1dc72775
 +    enter_context(h,[&](ID3D11DeviceContext4 &) { s->texture->Release(); s->texture=nullptr; });
 +}
 diff --git a/driver/umd/dxvk/ddi-video.cpp b/driver/umd/dxvk/ddi-video.cpp
-index 5f6f6e52..01dfb799 100644
+index 1051c617..f676ca7d 100644
 --- a/driver/umd/dxvk/ddi-video.cpp
 +++ b/driver/umd/dxvk/ddi-video.cpp
-@@ -3,6 +3,9 @@
+@@ -2,6 +2,9 @@
  #include "ddi-video.h"
  #include "ddi-resource.h"
  #include "ddi-status-note.h"
@@ -191,7 +191,7 @@ index 5f6f6e52..01dfb799 100644
  #include <cstddef>
  #include <cstring>
  #include <vector>
-@@ -196,36 +199,8 @@ void note_space(const char *entry,D3DDDI_COLOR_SPACE_TYPE space) {
+@@ -195,36 +198,8 @@ void note_space(const char *entry,D3DDDI_COLOR_SPACE_TYPE space) {
  }
  std::atomic_uint video_subobject_notes{8};
  
@@ -230,7 +230,7 @@ index 5f6f6e52..01dfb799 100644
  HRESULT APIENTRY decoder_handle(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE,HANDLE *handle) {
      if (handle) *handle=nullptr;
      return ddi_status_note("VideoDecoderGetHandle",refusal("VideoDecoderGetHandle"),DdiInputs("profiles=0"));
-@@ -238,12 +213,6 @@ HRESULT APIENTRY decoder_update_downsampling(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE
+@@ -237,12 +212,6 @@ HRESULT APIENTRY decoder_update_downsampling(D3D10DDI_HDEVICE,D3D11_1DDI_HDECODE
      D3DDDI_COLOR_SPACE_TYPE) {
      return ddi_status_note("VideoDecoderUpdateDownsampling",refusal("VideoDecoderUpdateDownsampling"),DdiInputs("profiles=0"));
  }
@@ -243,6 +243,47 @@ index 5f6f6e52..01dfb799 100644
  // The capability queries of WDDM 2.0 are all decoder queries (downsampling, decoder caps, histogram). The answer is
  // the empty one: zero bytes of every kind.
  void APIENTRY query_video_capabilities(D3D10DDI_HDEVICE,D3DWDDM2_0DDI_VIDEO_CAPABILITY_QUERY,UINT size,VOID *data) {
+diff --git a/driver/umd/dxvk/runtime-surface-allocation.cpp b/driver/umd/dxvk/runtime-surface-allocation.cpp
+index f5b945e7..82f5ee31 100644
+--- a/driver/umd/dxvk/runtime-surface-allocation.cpp
++++ b/driver/umd/dxvk/runtime-surface-allocation.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "runtime-surface-allocation.h"
+ #include "runtime-surface-format.h"
++#include "diagnostics.h"
+ #include "../../contract/bc250_hosted_va.h"
+ #include "../../contract/bc250_shared_resource_alloc.h"
+ #include <cstring>
+@@ -170,14 +171,26 @@ HRESULT map_runtime_surface(RuntimeDevice &device,const SurfacePagingQueue &queu
+     map.MinimumAddress=BC250_HOSTED_VA_MIN; map.MaximumAddress=BC250_HOSTED_VA_MAX;
+     map.SizeInPages=rounded/4096; map.Protection.Write=1;
+     HRESULT hr=device.KTCallbacks.pfnMapGpuVirtualAddressCb(device.hDevice,&map);
+-    if (FAILED(hr) && hr!=E_PENDING) return hr;
++    static std::atomic_uint mapNotes{16};
++    if (FAILED(hr) && hr!=E_PENDING) {
++        device_life_note(mapNotes,"BC250 surface map failed: hr=%08X allocation=%u bytes=%llu\n",unsigned(hr),
++            unsigned(allocation),(unsigned long long)rounded);
++        return hr;
++    }
+     out.address=map.VirtualAddress; out.bytes=rounded; out.fence=map.PagingFenceValue;
+     if (!bc250_hosted_va_in_window(out.address,rounded,BC250_HOSTED_VA_MIN,BC250_HOSTED_VA_MAX) ||
+         (hr==E_PENDING && !out.fence)) return E_FAIL;
+     D3DDDI_MAKERESIDENT resident{}; resident.hPagingQueue=queue.queue;
+     resident.NumAllocations=1; resident.AllocationList=&allocation;
++    // The same policy as the D3D12 shell and RADV (upstream main has this line too): over the current budget the call
++    // succeeds, over the maximum budget it still refuses.
++    resident.Flags.CantTrimFurther=1;
+     hr=device.KTCallbacks.pfnMakeResidentCb(device.hDevice,&resident);
+-    if (FAILED(hr) && hr!=E_PENDING) return hr; // Mapping retained for cleanup.
++    if (FAILED(hr) && hr!=E_PENDING) { // Mapping retained for cleanup.
++        device_life_note(mapNotes,"BC250 surface MakeResident failed: hr=%08X allocation=%u bytes=%llu trim=%llu\n",
++            unsigned(hr),unsigned(allocation),(unsigned long long)rounded,(unsigned long long)resident.NumBytesToTrim);
++        return hr;
++    }
+     // The output fence is defined only for E_PENDING. S_OK needs no new wait.
+     if (hr==E_PENDING) {
+         if (!resident.PagingFenceValue) return E_FAIL;
 diff --git a/driver/umd/dxvk/sw-video-decoder.h b/driver/umd/dxvk/sw-video-decoder.h
 new file mode 100644
 index 00000000..6111cd9c
